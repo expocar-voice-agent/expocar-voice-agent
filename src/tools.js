@@ -46,6 +46,33 @@ function italianHour(value) {
   return words[Number(value)] || String(value);
 }
 
+function englishHour(value) {
+  const words = {
+    0: "zero",
+    1: "one",
+    2: "two",
+    3: "three",
+    4: "four",
+    5: "five",
+    6: "six",
+    7: "seven",
+    8: "eight",
+    9: "nine",
+    10: "ten",
+    11: "eleven",
+    12: "twelve",
+    13: "one",
+    14: "two",
+    15: "three",
+    16: "four",
+    17: "five",
+    18: "six",
+    19: "seven",
+    20: "eight"
+  };
+  return words[Number(value)] || String(value);
+}
+
 function spokenRomeDate(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "l'orario richiesto";
@@ -68,6 +95,34 @@ function spokenRomeDate(value) {
   return `${data.weekday} ${Number(data.day)} ${data.month}, alle ore ${hourText}`;
 }
 
+function spokenRomeDateEnglish(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "the requested time";
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/Rome",
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).formatToParts(date);
+  const data = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const minute = data.minute || "00";
+  const hour = Number(data.hour);
+  const dayPart = hour >= 18 ? "in the evening" : hour >= 12 ? "in the afternoon" : "in the morning";
+  const hourText = minute === "30"
+    ? `${englishHour(data.hour)} thirty`
+    : minute === "00"
+      ? englishHour(data.hour)
+      : `${englishHour(data.hour)} ${minute.split("").join(" ")}`;
+  return `${data.weekday} ${Number(data.day)} ${data.month}, at ${hourText} ${dayPart}`;
+}
+
+function spokenRomeDateForLanguage(value, args = {}) {
+  return conversationLanguage(args) === "en" ? spokenRomeDateEnglish(value) : spokenRomeDate(value);
+}
+
 function shortRomeDate(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "orario da verificare";
@@ -79,6 +134,16 @@ function shortRomeDate(value) {
     hour: "2-digit",
     minute: "2-digit"
   }).format(date);
+}
+
+function shortRomeDateEnglish(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "time to be checked";
+  return spokenRomeDateEnglish(value);
+}
+
+function shortRomeDateForLanguage(value, args = {}) {
+  return conversationLanguage(args) === "en" ? shortRomeDateEnglish(value) : shortRomeDate(value);
 }
 
 function parseAppointmentDate(args = {}, { fallbackToday = false } = {}) {
@@ -100,12 +165,12 @@ function isWeekendInRome(date) {
   return ["Sat", "Sun"].includes(weekday);
 }
 
-function nextBusinessDayLabel(date) {
+function nextBusinessDayLabel(date, args = {}) {
   const next = new Date(date);
   do {
     next.setDate(next.getDate() + 1);
   } while (isWeekendInRome(next));
-  return new Intl.DateTimeFormat("it-IT", {
+  return new Intl.DateTimeFormat(conversationLanguage(args) === "en" ? "en-GB" : "it-IT", {
     timeZone: config.business.timezone,
     weekday: "long",
     day: "numeric",
@@ -116,54 +181,93 @@ function nextBusinessDayLabel(date) {
 function weekendAppointmentBlock(args = {}, { fallbackToday = false } = {}) {
   const date = parseAppointmentDate(args, { fallbackToday });
   if (!date || !isWeekendInRome(date)) return null;
-  const nextDay = nextBusinessDayLabel(date);
+  const language = conversationLanguage(args);
+  const isEnglish = language === "en";
+  const nextDay = nextBusinessDayLabel(date, args);
   return {
     bookingSystemAvailable: false,
     weekendBlocked: true,
     requestedDate: args.localDate || args.preferredDate || args.requestedStartTime || args.startTime || "",
-    spokenReply: `Sabato e domenica non fissiamo appuntamenti in sede e non e possibile visionare auto in giornata. Il primo giorno utile e ${nextDay}: vuole che le proponga un orario disponibile?`,
-    message: "Usa spokenReply. Non controllare l'agenda per sabato o domenica e non dire che stai verificando disponibilita."
+    language,
+    spokenReply: isEnglish
+      ? `On Saturdays and Sundays we don't schedule showroom visits. The first useful day is ${nextDay}. Would you like me to suggest an available time?`
+      : `Sabato e domenica non fissiamo appuntamenti in sede e non e possibile visionare auto in giornata. Il primo giorno utile e ${nextDay}: vuole che le proponga un orario disponibile?`,
+    message: isEnglish
+      ? "Use spokenReply in English. Do not check the calendar for Saturday or Sunday."
+      : "Usa spokenReply. Non controllare l'agenda per sabato o domenica e non dire che stai verificando disponibilita."
   };
 }
 
-function slimSlot(slot) {
+function slimSlot(slot, args = {}) {
   if (!slot) return null;
   return {
     start: slot.start,
-    label: slot.label || shortRomeDate(slot.start)
+    label: conversationLanguage(args) === "en"
+      ? shortRomeDateForLanguage(slot.start, args)
+      : slot.label || shortRomeDateForLanguage(slot.start, args)
   };
 }
 
-function spokenAlternatives(slots = []) {
+function spokenAlternatives(slots = [], args = {}) {
   const labels = slots.map((slot) => slot.label).filter(Boolean);
   if (!labels.length) return "";
-  const prefixes = ["prima possibilita", "seconda possibilita", "terza possibilita"];
+  const prefixes = conversationLanguage(args) === "en"
+    ? ["first option", "second option", "third option"]
+    : ["prima possibilita", "seconda possibilita", "terza possibilita"];
   return labels
-    .map((label, index) => `${prefixes[index] || "altra possibilita"}: ${label}`)
+    .map((label, index) => `${prefixes[index] || (conversationLanguage(args) === "en" ? "another option" : "altra possibilita")}: ${label}`)
     .join(". ");
 }
 
 function inventorySpokenReply(inventory) {
+  const isEnglish = conversationLanguage(inventory) === "en";
   if (inventory.count > 2 && !inventory.hasSpecificModelFilter) {
-    return `Ne vedo ${inventory.count} compatibili. Cerca un modello in particolare, oppure vuole che le dica le prime disponibili?`;
+    return isEnglish
+      ? `I see ${inventory.count} matching cars. Are you looking for a specific model, or would you like me to tell you the first available ones?`
+      : `Ne vedo ${inventory.count} compatibili. Cerca un modello in particolare, oppure vuole che le dica le prime disponibili?`;
   }
 
   const lines = (inventory.results || [])
     .slice(0, 2)
     .map((car) => {
-      const detail = car.shortDetailLine || car.spokenLine;
-      return detail ? `Per ${car.intro || "questa auto"}. ${detail}.` : "";
+      const intro = isEnglish ? car.englishIntro || "this car" : car.intro || "questa auto";
+      const detail = isEnglish
+        ? car.englishShortDetailLine || car.englishSpokenLine
+        : car.shortDetailLine || car.spokenLine;
+      const prefix = isEnglish ? "For" : "Per";
+      return detail ? `${prefix} ${intro}. ${detail}.` : "";
     })
     .filter(Boolean);
   if (!lines.length) {
-    return "Al momento non vedo una corrispondenza precisa in stock. Se vuole, posso raccogliere le preferenze e far verificare una ricerca su misura.";
+    return isEnglish
+      ? "I don't see an exact match in stock right now. If you like, I can note your preferences and have a tailored search checked for you."
+      : "Al momento non vedo una corrispondenza precisa in stock. Se vuole, posso raccogliere le preferenze e far verificare una ricerca su misura.";
   }
   if (inventory.fallbackFromRequestedVehicle) {
+    if (isEnglish) {
+      const prefix = inventory.count === 1
+        ? "I don't see an exact match with those details, but I do see this car in stock. "
+        : `I don't see an exact match with those details, but I do see ${inventory.count} cars of that model in stock. `;
+      const more = inventory.count > lines.length ? "If you like, I can also check the others. " : "";
+      return `${prefix}${lines.join(" ")} ${more}If you would like to see it, we can arrange a visit at our showroom.`;
+    }
     const prefix = inventory.count === 1
       ? "Non vedo una corrispondenza precisa con quelle caratteristiche, però vedo questa auto in stock. "
       : `Non vedo una corrispondenza precisa con quelle caratteristiche, però vedo ${inventory.count} auto di quel modello in stock. `;
     const more = inventory.count > lines.length ? "Se vuole, poi posso verificare anche le altre. " : "";
     return `${prefix}${lines.join(" ")} ${more}Se le interessa vederla, possiamo fissare una visita in sede.`;
+  }
+  if (isEnglish) {
+    const prefix = inventory.count > lines.length
+      ? `I see ${inventory.count} matching cars. I'll tell you the first two closest to your request. `
+      : inventory.count === 1
+        ? "I see one available. "
+        : `I see ${inventory.count} available. `;
+    const more = inventory.count > lines.length ? "If you like, I can also check similar models. " : "";
+    const nextStep = inventory.count === 1
+      ? "If you would like to see it, we can arrange a visit at our showroom."
+      : "Which one would you like more details about, or would you like to arrange a visit?";
+    return `${prefix}${lines.join(" ")} ${more}${nextStep}`;
   }
   const prefix = inventory.count > lines.length
     ? `Ne vedo ${inventory.count} compatibili. Le dico le prime due piu vicine alla richiesta. `
@@ -307,7 +411,9 @@ export async function transferActiveCall({ callSid, from, reason, language }) {
       phone: to || config.twilio.humanTransferTo,
       spokenReply: transferOutsideHoursReply(replyContext),
       language: conversationLanguage(replyContext),
-      message: "Usa spokenReply. Non trasferire fuori orario."
+      message: conversationLanguage(replyContext) === "en"
+        ? "Use spokenReply in English. Do not transfer outside business hours."
+        : "Usa spokenReply. Non trasferire fuori orario."
     };
   }
   if (!client || !callSid || !to) {
@@ -327,7 +433,7 @@ export async function transferActiveCall({ callSid, from, reason, language }) {
       phone: to || config.twilio.humanTransferTo,
       spokenReply: transferUnavailableReply(replyContext),
       language: conversationLanguage(replyContext),
-      message: "Usa spokenReply."
+      message: conversationLanguage(replyContext) === "en" ? "Use spokenReply in English." : "Usa spokenReply."
     };
   }
 
@@ -371,7 +477,9 @@ export async function transferActiveCall({ callSid, from, reason, language }) {
     phone: to,
     spokenReply: transferReply(replyContext),
     language: conversationLanguage(replyContext),
-    message: "Trasferimento avviato. Non aggiungere altro."
+    message: conversationLanguage(replyContext) === "en"
+      ? "Transfer started. Do not add anything else."
+      : "Trasferimento avviato. Non aggiungere altro."
   };
 }
 
@@ -390,7 +498,12 @@ export const realtimeTools = [
         maxBudget: { type: "number" },
         maxMileage: { type: "number" },
         minYear: { type: "number" },
-        keyword: { type: "string" }
+        keyword: { type: "string" },
+        language: {
+          type: "string",
+          enum: ["it", "en"],
+          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente parla inglese o non parla italiano."
+        }
       }
     }
   },
@@ -416,6 +529,11 @@ export const realtimeTools = [
         preferredDate: {
           type: "string",
           description: "Data preferita in formato ISO, se il cliente ne indica una."
+        },
+        language: {
+          type: "string",
+          enum: ["it", "en"],
+          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente parla inglese o non parla italiano."
         }
       }
     }
@@ -438,7 +556,12 @@ export const realtimeTools = [
         startTime: { type: "string", description: "Orario richiesto dal cliente. Interpreta sempre come orario locale italiano, non UTC." },
         localDate: { type: "string", description: "Data locale dell'appuntamento in Italia, formato YYYY-MM-DD." },
         localTime: { type: "string", description: "Ora locale dell'appuntamento in Italia, formato HH:mm, per esempio 11:00." },
-        notes: { type: "string" }
+        notes: { type: "string" },
+        language: {
+          type: "string",
+          enum: ["it", "en"],
+          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente parla inglese o non parla italiano."
+        }
       }
     }
   },
@@ -465,7 +588,12 @@ export const realtimeTools = [
         tradeIn: { type: "string" },
         payment: { type: "string" },
         financing: { type: "string" },
-        notes: { type: "string" }
+        notes: { type: "string" },
+        language: {
+          type: "string",
+          enum: ["it", "en"],
+          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente parla inglese o non parla italiano."
+        }
       }
     }
   },
@@ -492,7 +620,12 @@ export const realtimeTools = [
     parameters: {
       type: "object",
       properties: {
-        reason: { type: "string", description: "Motivo della chiusura, per esempio saluti finali del cliente." }
+        reason: { type: "string", description: "Motivo della chiusura, per esempio saluti finali del cliente." },
+        language: {
+          type: "string",
+          enum: ["it", "en"],
+          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente parla inglese o non parla italiano."
+        }
       }
     }
   },
@@ -504,7 +637,12 @@ export const realtimeTools = [
       type: "object",
       required: ["summary"],
       properties: {
-        summary: { type: "string" }
+        summary: { type: "string" },
+        language: {
+          type: "string",
+          enum: ["it", "en"],
+          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente parla inglese o non parla italiano."
+        }
       }
     }
   }
@@ -514,37 +652,52 @@ export async function runTool(name, args, context = {}) {
   const callerPhone = normalizePhone(context.from);
   if (name === "cerca_auto") {
     const inventory = await searchInventoryDetailed(args);
+    const language = conversationLanguage(args);
+    const isEnglish = language === "en";
     if (!hasInventoryFilters(args)) {
       return {
         results: [],
         count: inventory.totalAvailable,
         shownCount: 0,
         totalAvailable: inventory.totalAvailable,
-        spokenReply: `In questo momento vedo ${inventory.totalAvailable} veicoli disponibili nel nostro parco. Che tipo di auto sta cercando?`,
-        message: `Usa spokenReply. Non elencare modelli se il cliente ha chiesto solo il totale.`
+        language,
+        spokenReply: isEnglish
+          ? `At the moment I see ${inventory.totalAvailable} vehicles available in our stock. What kind of car are you looking for?`
+          : `In questo momento vedo ${inventory.totalAvailable} veicoli disponibili nel nostro parco. Che tipo di auto sta cercando?`,
+        message: isEnglish
+          ? `Use spokenReply in English. Do not list models if the customer only asked for the total.`
+          : `Usa spokenReply. Non elencare modelli se il cliente ha chiesto solo il totale.`
       };
     }
 
     const hasSpecific = hasSpecificModelFilter(args);
     const spokenReply = inventorySpokenReply({
       ...inventory,
-      hasSpecificModelFilter: hasSpecific
+      hasSpecificModelFilter: hasSpecific,
+      language
     });
     return {
       results: inventory.results,
       count: inventory.count,
       shownCount: inventory.results.length,
       totalAvailable: inventory.totalAvailable,
+      language,
       hasSpecificModelFilter: hasSpecific,
       fallbackFromRequestedVehicle: inventory.fallbackFromRequestedVehicle,
       spokenReply,
       message: inventory.count
-        ? `Usa spokenReply come base, senza leggere campi tecnici. Se hasSpecificModelFilter e false e ci sono molte auto, chiedi prima quale modello cerca invece di elencarle tutte. Se il cliente chiede dettagli base come cambio, carburante, colore o cavalli, usa detailLine o rispondi solo al dettaglio richiesto. Non aggiungere titoli, versioni, allestimenti, optional o descrizioni.`
-        : `Usa spokenReply. Non dire che e impossibile: proponi ricerca su misura o verifica con consulente.`
+        ? isEnglish
+          ? `Use spokenReply in English as the base. Do not read technical fields. If hasSpecificModelFilter is false and there are many cars, ask which model the customer wants before listing them. If the customer asks for basic details such as gearbox, fuel, color or horsepower, use englishDetailLine or answer only that detail. Do not add titles, trims, options or descriptions.`
+          : `Usa spokenReply come base, senza leggere campi tecnici. Se hasSpecificModelFilter e false e ci sono molte auto, chiedi prima quale modello cerca invece di elencarle tutte. Se il cliente chiede dettagli base come cambio, carburante, colore o cavalli, usa detailLine o rispondi solo al dettaglio richiesto. Non aggiungere titoli, versioni, allestimenti, optional o descrizioni.`
+        : isEnglish
+          ? `Use spokenReply in English. Do not say it is impossible: propose a tailored search or a consultant check.`
+          : `Usa spokenReply. Non dire che e impossibile: proponi ricerca su misura o verifica con consulente.`
     };
   }
 
   if (name === "controlla_disponibilita") {
+    const language = conversationLanguage(args);
+    const isEnglish = language === "en";
     const weekendBlock = weekendAppointmentBlock(args, { fallbackToday: true });
     if (weekendBlock) return weekendBlock;
 
@@ -559,16 +712,22 @@ export async function runTool(name, args, context = {}) {
           2800,
           "SimplyBook non ha risposto in tempo."
         );
-        const slot = slimSlot(requestedSlot.slot);
-        const alternatives = (requestedSlot.alternatives || []).map(slimSlot).filter(Boolean);
-        const nextAlternatives = (requestedSlot.nextAlternatives || []).map(slimSlot).filter(Boolean);
-        const sameDayText = spokenAlternatives(alternatives);
-        const nextDayText = spokenAlternatives(nextAlternatives);
-        const alternativeText = alternatives.length
-          ? `Alternative disponibili nello stesso giorno. ${sameDayText}.`
-          : nextAlternatives.length
-            ? `Per quel giorno non ci sono orari disponibili. Prime alternative nei giorni successivi. ${nextDayText}.`
-            : "Non risultano alternative immediate: raccogli una preferenza e fai confermare da un consulente.";
+        const slot = slimSlot(requestedSlot.slot, args);
+        const alternatives = (requestedSlot.alternatives || []).map((item) => slimSlot(item, args)).filter(Boolean);
+        const nextAlternatives = (requestedSlot.nextAlternatives || []).map((item) => slimSlot(item, args)).filter(Boolean);
+        const sameDayText = spokenAlternatives(alternatives, args);
+        const nextDayText = spokenAlternatives(nextAlternatives, args);
+        const alternativeText = isEnglish
+          ? alternatives.length
+            ? `Available alternatives on the same day. ${sameDayText}.`
+            : nextAlternatives.length
+              ? `There are no available times on that day. First alternatives on the following days. ${nextDayText}.`
+              : "There are no immediate alternatives: take the preference and have a consultant confirm it."
+          : alternatives.length
+            ? `Alternative disponibili nello stesso giorno. ${sameDayText}.`
+            : nextAlternatives.length
+              ? `Per quel giorno non ci sono orari disponibili. Prime alternative nei giorni successivi. ${nextDayText}.`
+              : "Non risultano alternative immediate: raccogli una preferenza e fai confermare da un consulente.";
         return {
           bookingSystemAvailable: true,
           requestedAvailable: Boolean(requestedSlot.available),
@@ -576,16 +735,29 @@ export async function runTool(name, args, context = {}) {
           alternatives,
           nextAlternatives,
           reason: requestedSlot.reason || "",
-          spokenReply: requestedSlot.available
-            ? `${slot?.label || "L'orario richiesto"} e disponibile. Mi conferma nome, telefono ed email per bloccarlo?`
-            : alternatives.length
-              ? `Quell'orario non e disponibile. Le posso proporre queste alternative: ${sameDayText}. Quale preferisce?`
-              : nextAlternatives.length
-                ? `Per quel giorno non vedo orari liberi. Le propongo queste alternative: ${nextDayText}. Quale le torna meglio?`
-                : "Per quell'orario non vedo disponibilita immediate. Mi lascia la preferenza e la faccio verificare in sede?",
+          language,
+          spokenReply: isEnglish
+            ? requestedSlot.available
+              ? `${slot?.label || "The requested time"} is available. Can you confirm your name, phone number and email so I can reserve it?`
+              : alternatives.length
+                ? `That time is not available. I can offer these alternatives: ${sameDayText}. Which one works best for you?`
+                : nextAlternatives.length
+                  ? `I don't see free times on that day. I can offer these alternatives: ${nextDayText}. Which one works better for you?`
+                  : "I don't see immediate availability for that time. Can I note your preference and have it checked at the showroom?"
+            : requestedSlot.available
+              ? `${slot?.label || "L'orario richiesto"} e disponibile. Mi conferma nome, telefono ed email per bloccarlo?`
+              : alternatives.length
+                ? `Quell'orario non e disponibile. Le posso proporre queste alternative: ${sameDayText}. Quale preferisce?`
+                : nextAlternatives.length
+                  ? `Per quel giorno non vedo orari liberi. Le propongo queste alternative: ${nextDayText}. Quale le torna meglio?`
+                  : "Per quell'orario non vedo disponibilita immediate. Mi lascia la preferenza e la faccio verificare in sede?",
           message: requestedSlot.available
-            ? `Usa spokenReply. Se mancano nome, telefono o email chiedili prima di creare la prenotazione.`
-            : `Usa spokenReply. ${alternativeText}`
+            ? isEnglish
+              ? `Use spokenReply in English. If name, phone number or email are missing, ask for them before creating the booking.`
+              : `Usa spokenReply. Se mancano nome, telefono o email chiedili prima di creare la prenotazione.`
+            : isEnglish
+              ? `Use spokenReply in English. ${alternativeText}`
+              : `Usa spokenReply. ${alternativeText}`
         };
       }
       const slots = await withTimeout(
@@ -593,18 +765,27 @@ export async function runTool(name, args, context = {}) {
         2800,
         "SimplyBook non ha risposto in tempo."
       );
-      const alternatives = slots.slice(0, 2).map(slimSlot).filter(Boolean);
-      const alternativesText = spokenAlternatives(alternatives);
+      const alternatives = slots.slice(0, 2).map((item) => slimSlot(item, args)).filter(Boolean);
+      const alternativesText = spokenAlternatives(alternatives, args);
       return {
         bookingSystemAvailable: true,
         alternatives,
         firstAvailable: alternatives[0] || null,
-        spokenReply: alternatives.length
-          ? `Le prime disponibilita che vedo sono queste: ${alternativesText}. Quale preferisce?`
-          : "Non vedo orari liberi immediati. Mi dice giorno e fascia oraria preferiti e lo faccio verificare in sede?",
+        language,
+        spokenReply: isEnglish
+          ? alternatives.length
+            ? `The first available times I see are: ${alternativesText}. Which one do you prefer?`
+            : "I don't see immediate free times. Tell me your preferred day and time range, and I'll have it checked at the showroom."
+          : alternatives.length
+            ? `Le prime disponibilita che vedo sono queste: ${alternativesText}. Quale preferisce?`
+            : "Non vedo orari liberi immediati. Mi dice giorno e fascia oraria preferiti e lo faccio verificare in sede?",
         message: alternatives.length
-          ? `Usa spokenReply scandendo bene giorno e ora.`
-          : "Usa spokenReply."
+          ? isEnglish
+            ? `Use spokenReply in English, reading day and time clearly.`
+            : `Usa spokenReply scandendo bene giorno e ora.`
+          : isEnglish
+            ? "Use spokenReply in English."
+            : "Usa spokenReply."
       };
     } catch (error) {
       saveLead({
@@ -627,13 +808,20 @@ export async function runTool(name, args, context = {}) {
       return {
         slots: [],
         bookingSystemAvailable: false,
-        spokenReply: "Il controllo agenda sta impiegando qualche secondo. Intanto mi lasci nome, giorno e orario preferito, cosi lo faccio verificare subito in sede.",
-        message: "Usa spokenReply. Non restare in silenzio."
+        language,
+        spokenReply: isEnglish
+          ? "The calendar check is taking a few seconds. In the meantime, please give me your name, preferred day and time, and I'll have it checked at the showroom."
+          : "Il controllo agenda sta impiegando qualche secondo. Intanto mi lasci nome, giorno e orario preferito, cosi lo faccio verificare subito in sede.",
+        message: isEnglish
+          ? "Use spokenReply in English. Do not stay silent."
+          : "Usa spokenReply. Non restare in silenzio."
       };
     }
   }
 
   if (name === "crea_appuntamento") {
+    const language = conversationLanguage(args);
+    const isEnglish = language === "en";
     const weekendBlock = weekendAppointmentBlock(args);
     if (weekendBlock) {
       return {
@@ -646,16 +834,24 @@ export async function runTool(name, args, context = {}) {
       return {
         appointment: null,
         missingEmailQuestion: true,
-        spokenReply: "Mi lascia anche un indirizzo email per la conferma? Se preferisce non comunicarlo, va bene lo stesso.",
-        message: "Usa spokenReply. Dopo la risposta potrai procedere."
+        language,
+        spokenReply: isEnglish
+          ? "Could you also give me an email address for the confirmation? If you prefer not to share it, that's fine."
+          : "Mi lascia anche un indirizzo email per la conferma? Se preferisce non comunicarlo, va bene lo stesso.",
+        message: isEnglish
+          ? "Use spokenReply in English. After the answer you can proceed."
+          : "Usa spokenReply. Dopo la risposta potrai procedere."
       };
     }
     if (!args.email && !args.emailUnavailable) {
       return {
         appointment: null,
         missingEmailAnswer: true,
-        spokenReply: "Mi conferma se vuole lasciarmi l'email o se preferisce procedere senza?",
-        message: "Usa spokenReply."
+        language,
+        spokenReply: isEnglish
+          ? "Can you confirm if you want to leave an email, or should we proceed without it?"
+          : "Mi conferma se vuole lasciarmi l'email o se preferisce procedere senza?",
+        message: isEnglish ? "Use spokenReply in English." : "Usa spokenReply."
       };
     }
     let appointment;
@@ -697,8 +893,13 @@ export async function runTool(name, args, context = {}) {
       return {
         appointment: null,
         pendingConfirmation: true,
-        spokenReply: "Ho preso nota della richiesta. La faccio verificare in sede e la ricontattiamo per la conferma definitiva.",
-        message: "Usa spokenReply. Non dire confermato."
+        language,
+        spokenReply: isEnglish
+          ? "I've noted the request. I'll have it checked at the showroom, and we'll contact you for final confirmation."
+          : "Ho preso nota della richiesta. La faccio verificare in sede e la ricontattiamo per la conferma definitiva.",
+        message: isEnglish
+          ? "Use spokenReply in English. Do not say confirmed."
+          : "Usa spokenReply. Non dire confermato."
       };
     }
     const appointmentStart = appointment.start || args.startTime;
@@ -734,15 +935,22 @@ export async function runTool(name, args, context = {}) {
     return {
       appointment: {
         start: appointmentStart,
-        label: spokenRomeDate(appointmentStart)
+        label: spokenRomeDateForLanguage(appointmentStart, args)
       },
       sellerNotified: true,
-      spokenReply: `Va bene, ho fissato la visita per ${spokenRomeDate(appointmentStart)}. Ricevera la conferma dal nostro sistema.`,
-      message: "Usa spokenReply. Non nominare SimplyBook e non ripetere la conferma."
+      language,
+      spokenReply: isEnglish
+        ? `All right, I booked the visit for ${spokenRomeDateForLanguage(appointmentStart, args)}. You'll receive the confirmation from our system.`
+        : `Va bene, ho fissato la visita per ${spokenRomeDateForLanguage(appointmentStart, args)}. Ricevera la conferma dal nostro sistema.`,
+      message: isEnglish
+        ? "Use spokenReply in English. Do not mention SimplyBook and do not repeat the confirmation."
+        : "Usa spokenReply. Non nominare SimplyBook e non ripetere la conferma."
     };
   }
 
   if (name === "registra_richiesta_importazione") {
+    const language = conversationLanguage(args);
+    const isEnglish = language === "en";
     const summary = args.summary || buildImportSummary(args);
     const lead = saveLead({
       type: "import_request",
@@ -758,7 +966,15 @@ export async function runTool(name, args, context = {}) {
         error: error.message
       });
     }
-    return { ok: true, lead };
+    return {
+      ok: true,
+      lead,
+      language,
+      spokenReply: isEnglish
+        ? "I've noted your request. A consultant will check the best options for you and contact you back."
+        : "Ho preso nota della richiesta. Un consulente verifichera le migliori opzioni e la ricontattera.",
+      message: isEnglish ? "Use spokenReply in English." : "Usa spokenReply."
+    };
   }
 
   if (name === "trasferisci_chiamata") {
@@ -782,7 +998,9 @@ export async function runTool(name, args, context = {}) {
         phone: to || config.twilio.humanTransferTo,
         language: conversationLanguage(args),
         spokenReply: transferOutsideHoursReply(args),
-        message: "Usa spokenReply. Non trasferire fuori orario."
+        message: conversationLanguage(args) === "en"
+          ? "Use spokenReply in English. Do not transfer outside business hours."
+          : "Usa spokenReply. Non trasferire fuori orario."
       };
     }
     if (!client || !context.callSid || !to) {
@@ -802,7 +1020,7 @@ export async function runTool(name, args, context = {}) {
         phone: to || config.twilio.humanTransferTo,
         language: conversationLanguage(args),
         spokenReply: transferUnavailableReply(args),
-        message: "Usa spokenReply."
+        message: conversationLanguage(args) === "en" ? "Use spokenReply in English." : "Usa spokenReply."
       };
     }
     return {
@@ -812,20 +1030,29 @@ export async function runTool(name, args, context = {}) {
       reason: args.reason,
       language: conversationLanguage(args),
       spokenReply: transferReply(args),
-      message: "Usa spokenReply e non aggiungere altro. Il trasferimento parte dopo la frase."
+      message: conversationLanguage(args) === "en"
+        ? "Use spokenReply in English and do not add anything else. The transfer starts after the phrase."
+        : "Usa spokenReply e non aggiungere altro. Il trasferimento parte dopo la frase."
     };
   }
 
   if (name === "chiudi_chiamata") {
+    const language = conversationLanguage(args);
+    const isEnglish = language === "en";
     return {
       ok: true,
       closeAfterResponse: true,
-      spokenReply: "Grazie a lei, buona giornata.",
-      message: "Usa spokenReply e non aggiungere altro. La chiamata verra chiusa dopo la risposta."
+      language,
+      spokenReply: isEnglish ? "Thank you, have a good day." : "Grazie a lei, buona giornata.",
+      message: isEnglish
+        ? "Use spokenReply in English and do not add anything else. The call will be closed after the response."
+        : "Usa spokenReply e non aggiungere altro. La chiamata verra chiusa dopo la risposta."
     };
   }
 
   if (name === "avvisa_venditore") {
+    const language = conversationLanguage(args);
+    const isEnglish = language === "en";
     saveLead({
       type: "seller_alert",
       summary: args.summary
@@ -839,7 +1066,14 @@ export async function runTool(name, args, context = {}) {
         error: error.message
       });
     }
-    return { ok: true };
+    return {
+      ok: true,
+      language,
+      spokenReply: isEnglish
+        ? "I've noted it. A consultant will check it and contact you back."
+        : "Ho preso nota. Un consulente verifichera e la ricontattera.",
+      message: isEnglish ? "Use spokenReply in English." : "Usa spokenReply."
+    };
   }
 
   throw new Error(`Unknown tool: ${name}`);

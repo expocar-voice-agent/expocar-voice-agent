@@ -389,7 +389,7 @@ function currentRomeInstruction() {
 async function handleRealtimeToolCall(event, openaiWs, session, options = {}) {
   const { name, call_id: callId } = event.item;
   const parsedArgs = safeJsonParse(event.item.arguments);
-  const args = name === "trasferisci_chiamata" && !parsedArgs.language
+  const args = !parsedArgs.language
     ? { ...parsedArgs, language: inferConversationLanguage(session) }
     : parsedArgs;
   const timeoutMs = name === "cerca_auto"
@@ -480,6 +480,7 @@ async function handleRealtimeToolCall(event, openaiWs, session, options = {}) {
     }));
   } catch (error) {
     clearTimeout(slowToolTimer);
+    const isEnglish = inferConversationLanguage(session) === "en" || String(args.language || "").toLowerCase().startsWith("en");
     logEvent("tool_call_failed", { name, error: error.message });
     alertSeller("tool_call_failed", {
       message: error.message,
@@ -495,14 +496,19 @@ async function handleRealtimeToolCall(event, openaiWs, session, options = {}) {
         output: JSON.stringify({
           error: error.message,
           spokenReply: name === "cerca_auto"
-            ? "Mi lasci verificare meglio questa disponibilita in sede, cosi non le do un'informazione imprecisa. Intanto mi conferma modello e budget?"
-            : "Mi lasci prendere nota della richiesta, cosi la faccio verificare in sede senza darle un'informazione imprecisa."
+            ? isEnglish
+              ? "Let me have this availability checked at the showroom, so I don't give you inaccurate information. Can you confirm the model and budget?"
+              : "Mi lasci verificare meglio questa disponibilita in sede, cosi non le do un'informazione imprecisa. Intanto mi conferma modello e budget?"
+            : isEnglish
+              ? "Let me note your request, so I can have it checked at the showroom without giving you inaccurate information."
+              : "Mi lasci prendere nota della richiesta, cosi la faccio verificare in sede senza darle un'informazione imprecisa.",
+          language: isEnglish ? "en" : "it"
         })
       }
     }));
   }
 
-  const followUpInstructions = "Rispondi subito nella lingua della conversazione: italiano se il cliente parla italiano, inglese semplice se il cliente non parla italiano. Se il risultato dello strumento contiene spokenReply, usala come base principale e non leggere campi tecnici, JSON, id, slot, date ISO o nomi di sistemi. Non usare spagnolo, francese o altre lingue. Non dire mai che il sistema e lento o che c'e un problema tecnico: se manca un dato, chiedi una conferma o di' che lo fai verificare in sede.";
+  const followUpInstructions = "Rispondi subito nella lingua della conversazione: italiano se il cliente parla italiano, inglese semplice se il cliente non parla italiano. Se il risultato dello strumento contiene language=en, rispondi solo in inglese. Se contiene spokenReply, usala come base principale e non leggere campi tecnici, JSON, id, slot, date ISO o nomi di sistemi. Non usare spagnolo, francese o altre lingue. Non dire mai che il sistema e lento o che c'e un problema tecnico: se manca un dato, chiedi una conferma o di' che lo fai verificare in sede.";
   if (typeof options.requestToolResponse === "function") {
     options.requestToolResponse(followUpInstructions, { toolName: name });
   } else {
@@ -1229,15 +1235,22 @@ export function bridgeTwilioToOpenAI(twilioWs) {
         requestToolResponse: (instructions, meta = {}) => {
           requestModelResponse(instructions, { ...meta, reason: "tool_output_ready" });
         },
-        onSlowTool: async (toolName) => {
+        onSlowTool: async (toolName, toolArgs = {}) => {
           if (!["cerca_auto", "controlla_disponibilita", "crea_appuntamento"].includes(toolName) || !twilioWs || twilioWs.readyState !== WebSocket.OPEN) return;
           logEvent("tool_call_bridge_audio", { callSid: session.callSid, toolName });
           if (useElevenLabs && streamSid) {
-            const bridgeText = toolName === "cerca_auto"
-              ? "Un attimo, le dico cosa vedo."
-              : toolName === "crea_appuntamento"
-                ? "Sto inserendo la prenotazione, un attimo."
-                : "Controllo l'agenda, un attimo.";
+            const isEnglish = String(toolArgs.language || inferConversationLanguage(session)).toLowerCase().startsWith("en");
+            const bridgeText = isEnglish
+              ? toolName === "cerca_auto"
+                ? "One moment, I'll check what I can see."
+                : toolName === "crea_appuntamento"
+                  ? "I'm entering the booking, one moment."
+                  : "I'm checking the calendar, one moment."
+              : toolName === "cerca_auto"
+                ? "Un attimo, le dico cosa vedo."
+                : toolName === "crea_appuntamento"
+                  ? "Sto inserendo la prenotazione, un attimo."
+                  : "Controllo l'agenda, un attimo.";
             await sendElevenLabsAudio(bridgeText);
             lastAssistantAudioAt = Date.now();
           }

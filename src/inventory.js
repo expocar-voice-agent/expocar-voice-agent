@@ -160,6 +160,11 @@ function spokenYear(value) {
   return String(year);
 }
 
+function spokenYearEnglish(value) {
+  const year = Number(cleanYear(value));
+  return year ? String(year) : cleanYear(value);
+}
+
 function cleanSpokenText(value) {
   return String(value || "")
     .normalize("NFKD")
@@ -281,6 +286,21 @@ function spokenModelText(value) {
     .trim();
 }
 
+function spokenModelTextEnglish(value) {
+  const text = cleanSpokenText(value);
+  const modelDigits = text.match(/^\d{3,4}$/);
+  if (modelDigits) return text.split("").join(" ");
+  return text
+    .replace(/\b([A-Z])\s*([0-9])\b/g, "$1 $2")
+    .replace(/\bGLA\b/gi, "G L A")
+    .replace(/\bGLB\b/gi, "G L B")
+    .replace(/\bGLC\b/gi, "G L C")
+    .replace(/\bGLE\b/gi, "G L E")
+    .replace(/\bGLS\b/gi, "G L S")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function spokenMileage(value) {
   const km = toNumber(value);
   if (!km) return "";
@@ -293,6 +313,12 @@ function spokenMileage(value) {
   return `circa ${smallItalianNumber(thousands)} mila chilometri`;
 }
 
+function spokenMileageEnglish(value) {
+  const km = toNumber(value);
+  if (!km) return "";
+  return `About ${new Intl.NumberFormat("en-US").format(km)} kilometers`;
+}
+
 function spokenPrice(value) {
   const price = toNumber(value);
   if (!price) return "";
@@ -302,31 +328,57 @@ function spokenPrice(value) {
   return `${smallItalianNumber(thousands)} mila ${smallItalianNumber(rest)} euro`;
 }
 
+function spokenPriceEnglish(value) {
+  const price = toNumber(value);
+  return price ? `${new Intl.NumberFormat("en-US").format(price)} euros` : "";
+}
+
 function spokenPower(value) {
   const power = toNumber(value);
   return power ? `${smallItalianNumber(power)} cavalli` : "";
 }
 
+function spokenPowerEnglish(value) {
+  const power = toNumber(value);
+  return power ? `${power} horsepower` : "";
+}
+
 function publicCar(car) {
   const brand = cleanSpokenText(car.brand);
   const model = spokenModelText(car.model);
+  const englishModel = spokenModelTextEnglish(car.model);
   const year = spokenYear(car.year);
+  const englishYear = spokenYearEnglish(car.year);
   const mileageText = spokenMileage(car.mileage);
+  const englishMileageText = spokenMileageEnglish(car.mileage);
   const priceText = spokenPrice(car.price);
+  const englishPriceText = spokenPriceEnglish(car.price);
   const color = cleanSpokenText(car.color);
   const gearbox = cleanSpokenText(car.gearbox);
   const fuel = cleanSpokenText(car.fuel);
   const powerText = spokenPower(car.powerCv);
+  const englishPowerText = spokenPowerEnglish(car.powerCv);
   const spokenLine = [
     [brand, model].filter(Boolean).join(" "),
     year ? `Anno ${year}` : "",
     mileageText,
     priceText ? `Prezzo ${priceText}` : ""
   ].filter(Boolean).join(". ");
+  const englishSpokenLine = [
+    [brand, englishModel].filter(Boolean).join(" "),
+    englishYear ? `Year ${englishYear}` : "",
+    englishMileageText,
+    englishPriceText ? `Price ${englishPriceText}` : ""
+  ].filter(Boolean).join(". ");
   const shortDetailLine = [
     year ? `Anno ${year}` : "",
     mileageText,
     priceText ? `Prezzo ${priceText}` : ""
+  ].filter(Boolean).join(". ");
+  const englishShortDetailLine = [
+    englishYear ? `Year ${englishYear}` : "",
+    englishMileageText,
+    englishPriceText ? `Price ${englishPriceText}` : ""
   ].filter(Boolean).join(". ");
   const detailLine = [
     spokenLine,
@@ -335,13 +387,25 @@ function publicCar(car) {
     fuel ? `Carburante ${fuel}` : "",
     powerText ? `Potenza ${powerText}` : ""
   ].filter(Boolean).join(". ");
+  const englishDetailLine = [
+    englishSpokenLine,
+    color ? `Color ${color}` : "",
+    gearbox ? `Gearbox ${gearbox}` : "",
+    fuel ? `Fuel ${fuel}` : "",
+    englishPowerText ? `Power ${englishPowerText}` : ""
+  ].filter(Boolean).join(". ");
   const intro = model || [brand, model].filter(Boolean).join(" ") || "questa auto";
+  const englishIntro = englishModel || [brand, englishModel].filter(Boolean).join(" ") || "this car";
 
   return {
     intro,
+    englishIntro,
     spokenLine,
+    englishSpokenLine,
     shortDetailLine,
-    detailLine
+    englishShortDetailLine,
+    detailLine,
+    englishDetailLine
   };
 }
 
