@@ -7,6 +7,7 @@ import { saveLead } from "./leads.js";
 import { alertSeller } from "./alerts.js";
 import { elevenLabsConfigured, streamElevenLabsUlaw } from "./elevenlabs.js";
 import { submitCallSummary } from "./callNotifications.js";
+import { inferConversationLanguage, updateConversationLanguage, isBackchannel } from "./conversationPolicy.js";
 
 function safeJsonParse(value, fallback = {}) {
   try {
@@ -102,6 +103,7 @@ function appendTranscript(session, speaker, text) {
   const clean = clipText(text, 500);
   if (!clean) return;
   session.transcript.push({ speaker, text: clean });
+  if (speaker === "Cliente") updateConversationLanguage(session, clean);
   updateLeadFacts(session, speaker, clean);
   logEvent("call_transcript_piece", {
     callSid: session.callSid,
@@ -350,20 +352,6 @@ async function sendFinalCallSummary(session) {
   });
 }
 
-function inferConversationLanguage(session) {
-  const recentCustomerText = session.transcript
-    .filter((piece) => piece.speaker === "Cliente")
-    .slice(-5)
-    .map((piece) => piece.text)
-    .join(" ")
-    .toLowerCase();
-  if (!recentCustomerText.trim()) return "it";
-
-  const englishMatches = recentCustomerText.match(/\b(hello|hi|please|english|speak|appointment|available|price|car|consultant|sales|thank you|yes|no|looking|interested|can you|do you|have you)\b/g)?.length || 0;
-  const italianMatches = recentCustomerText.match(/\b(buongiorno|salve|italiano|appuntamento|disponibile|prezzo|auto|macchina|consulente|venditore|grazie|si|vorrei|avete|posso|parlare)\b/g)?.length || 0;
-  return englishMatches > italianMatches + 1 ? "en" : "it";
-}
-
 function estimateSpeechMs(text) {
   const clean = String(text || "").replace(/\s+/g, " ").trim();
   if (!clean) return 0;
@@ -508,7 +496,7 @@ async function handleRealtimeToolCall(event, openaiWs, session, options = {}) {
     }));
   }
 
-  const followUpInstructions = "Rispondi subito nella lingua della conversazione: italiano se il cliente parla italiano, inglese semplice se il cliente non parla italiano. Se il risultato dello strumento contiene language=en, rispondi solo in inglese. Se contiene spokenReply, usala come base principale e non leggere campi tecnici, JSON, id, slot, date ISO o nomi di sistemi. Non usare spagnolo, francese o altre lingue. Non dire mai che il sistema e lento o che c'e un problema tecnico: se manca un dato, chiedi una conferma o di' che lo fai verificare in sede.";
+  const followUpInstructions = "Rispondi subito nella lingua concordata con il cliente. Mantieni l'italiano anche con accenti, dialetti o parole poco chiare; usa l'inglese solo dopo richieste chiare in inglese o una conferma del cliente. Se il risultato dello strumento contiene language=en, rispondi solo in inglese. Se contiene spokenReply, usala come base principale e non leggere campi tecnici, JSON, id, slot, date ISO o nomi di sistemi. Non usare spagnolo, francese o altre lingue. Non dire mai che il sistema e lento o che c'e un problema tecnico: se manca un dato, chiedi una conferma o di' che lo fai verificare in sede.";
   if (typeof options.requestToolResponse === "function") {
     options.requestToolResponse(followUpInstructions, { toolName: name });
   } else {
@@ -596,6 +584,9 @@ export function bridgeTwilioToOpenAI(twilioWs) {
   let streamSid;
   let audioDeltaCount = 0;
   let responseInProgress = false;
+  let modelResponseActive = false;
+  let responseRequestPending = false;
+  let activeResponseId = "";
   let responseStartedAt = 0;
   let lastStuckResponseRecoveryAt = 0;
   let waitingForCustomer = false;
@@ -603,6 +594,10 @@ export function bridgeTwilioToOpenAI(twilioWs) {
   let silenceTimer;
   let bargeInTimer;
   let customerSpeechActive = false;
+  let lastCustomerVoiceAt = 0;
+  let customerTurn = null;
+  const pendingCustomerTurns = new Map();
+  let deferredResponseTimer;
   let assistantAudioQueuedUntil = 0;
   let ttsPlaybackGeneration = 0;
   let assistantTtsInterrupted = false;
@@ -619,6 +614,8 @@ export function bridgeTwilioToOpenAI(twilioWs) {
   let assistantTextBuffer = "";
   let assistantTtsRemainder = "";
   let assistantTtsQueue = Promise.resolve();
+  let ttsPending = 0;
+  let ttsAbortController = new AbortController();
   let pendingToolResponseInstructions = "";
   let pendingToolResponseAt = 0;
   const useElevenLabs = elevenLabsConfigured();
@@ -628,6 +625,7 @@ export function bridgeTwilioToOpenAI(twilioWs) {
     from: "",
     to: "",
     transcript: [],
+    language: "it",
     toolCalls: [],
     leadFacts: {},
     closeAfterResponse: false,
@@ -643,14 +641,51 @@ export function bridgeTwilioToOpenAI(twilioWs) {
   );
 
   function sendQuickAudio(instructions) {
-    if (openaiWs.readyState !== WebSocket.OPEN) return;
-    openaiWs.send(JSON.stringify({
-      type: "response.create",
-      response: {
-        output_modalities: [useElevenLabs ? "text" : "audio"],
-        instructions
-      }
-    }));
+    requestModelResponse(instructions, { reason: "quick_audio" });
+  }
+
+  function assistantIsPlaying() {
+    return ttsPending > 0 || Date.now() < assistantAudioQueuedUntil;
+  }
+
+  function scheduleDeferredResponse() {
+    clearTimeout(deferredResponseTimer);
+    deferredResponseTimer = setTimeout(() => {
+      flushPendingToolResponse("listening_or_playback_finished");
+    }, Math.max(100, assistantAudioQueuedUntil - Date.now() + 60));
+  }
+
+  function interruptAssistant() {
+    if (initialGreetingInProgress || assistantTtsInterrupted) return;
+    if (modelResponseActive && openaiWs.readyState === WebSocket.OPEN) {
+      openaiWs.send(JSON.stringify({ type: "response.cancel" }));
+    }
+    assistantTtsInterrupted = true;
+    ttsPlaybackGeneration += 1;
+    ttsAbortController.abort();
+    if (streamSid && twilioWs.readyState === WebSocket.OPEN) {
+      twilioWs.send(JSON.stringify({ event: "clear", streamSid }));
+    }
+    assistantAudioQueuedUntil = 0;
+    // Discard a pending filler/tool utterance: the next reply must address the customer.
+    pendingToolResponseInstructions = "";
+    pendingToolResponseAt = 0;
+  }
+
+  function respondToCustomer(turn, text = "") {
+    if (turn.handled) return;
+    turn.handled = true;
+    clearTimeout(turn.timer);
+    if (turn.beforeGreeting) return;
+    if (turn.overlap && !turn.interrupted && turn.durationMs < 1000 && isBackchannel(text)) {
+      logEvent("customer_backchannel_ignored", { callSid: session.callSid });
+      return;
+    }
+    if (turn.overlap && !initialGreetingInProgress) interruptAssistant();
+    requestModelResponse(
+      "Rispondi brevemente all'ultima richiesta del cliente, solo dopo averlo ascoltato. Mantieni l'argomento e la lingua concordata. Se non hai capito, chiedi cortesemente di ripetere piu lentamente senza cambiare lingua. Non trattare un semplice assenso come una nuova richiesta.",
+      { reason: "customer_turn_completed" }
+    );
   }
 
   function requestModelResponse(instructions, meta = {}) {
@@ -658,7 +693,7 @@ export function bridgeTwilioToOpenAI(twilioWs) {
     const clean = String(instructions || "").trim();
     if (!clean) return;
 
-    if (responseInProgress) {
+    if (responseInProgress || responseRequestPending || customerSpeechActive || pendingCustomerTurns.size || assistantIsPlaying()) {
       pendingToolResponseInstructions = clean;
       pendingToolResponseAt = Date.now();
       logEvent("model_response_deferred", {
@@ -667,11 +702,14 @@ export function bridgeTwilioToOpenAI(twilioWs) {
         toolName: meta.toolName || ""
       });
       resetSilenceTimer();
+      scheduleDeferredResponse();
       return;
     }
 
     pendingToolResponseInstructions = "";
     pendingToolResponseAt = 0;
+    clearTimeout(deferredResponseTimer);
+    responseRequestPending = true;
     openaiWs.send(JSON.stringify({
       type: "response.create",
       response: {
@@ -682,7 +720,11 @@ export function bridgeTwilioToOpenAI(twilioWs) {
   }
 
   function flushPendingToolResponse(reason = "response_done") {
-    if (!pendingToolResponseInstructions || responseInProgress) return;
+    if (!pendingToolResponseInstructions) return;
+    if (responseInProgress || responseRequestPending || customerSpeechActive || pendingCustomerTurns.size || assistantIsPlaying()) {
+      scheduleDeferredResponse();
+      return;
+    }
     const instructions = pendingToolResponseInstructions;
     pendingToolResponseInstructions = "";
     pendingToolResponseAt = 0;
@@ -693,10 +735,9 @@ export function bridgeTwilioToOpenAI(twilioWs) {
     requestModelResponse(instructions, { reason });
   }
 
-  async function sendElevenLabsAudio(text) {
+  async function sendElevenLabsAudio(text, playbackGeneration, signal) {
     if (!useElevenLabs || !streamSid || !text.trim()) return false;
-    if (assistantTtsInterrupted) return false;
-    const playbackGeneration = ++ttsPlaybackGeneration;
+    if (assistantTtsInterrupted || playbackGeneration !== ttsPlaybackGeneration) return false;
     try {
       const result = await streamElevenLabsUlaw(text, async (audio) => {
         const frameBytes = Math.max(80, config.elevenlabs.frameBytes || 160);
@@ -714,10 +755,11 @@ export function bridgeTwilioToOpenAI(twilioWs) {
           }));
           if (frameDelayMs) await sleep(frameDelayMs);
         }
-      });
+      }, { signal });
       if (result.skipped) return false;
       return true;
     } catch (error) {
+      if (signal.aborted) return false;
       logEvent("elevenlabs_tts_failed", {
         callSid: session.callSid,
         from: session.from,
@@ -735,7 +777,14 @@ export function bridgeTwilioToOpenAI(twilioWs) {
   function queueElevenLabsAudio(text) {
     const clean = String(text || "").replace(/\s+/g, " ").trim();
     if (!useElevenLabs || !clean || assistantTtsInterrupted) return assistantTtsQueue;
-    assistantTtsQueue = assistantTtsQueue.then(() => sendElevenLabsAudio(clean));
+    const generation = ttsPlaybackGeneration;
+    const signal = ttsAbortController.signal;
+    ttsPending += 1;
+    assistantTtsQueue = assistantTtsQueue.then(() => sendElevenLabsAudio(clean, generation, signal))
+      .finally(() => {
+        ttsPending -= 1;
+        if (pendingToolResponseInstructions) scheduleDeferredResponse();
+      });
     return assistantTtsQueue;
   }
 
@@ -758,6 +807,9 @@ export function bridgeTwilioToOpenAI(twilioWs) {
   }
 
   function resetAssistantResponseAudio() {
+    ttsPlaybackGeneration += 1;
+    ttsAbortController.abort();
+    ttsAbortController = new AbortController();
     assistantTextBuffer = "";
     assistantTtsRemainder = "";
     assistantTtsQueue = Promise.resolve();
@@ -773,7 +825,7 @@ export function bridgeTwilioToOpenAI(twilioWs) {
   }
 
   function sendInitialGreeting({ repeat = false } = {}) {
-    if (openaiWs.readyState !== WebSocket.OPEN || responseInProgress) return;
+    if (openaiWs.readyState !== WebSocket.OPEN || responseInProgress || responseRequestPending) return;
     if (!repeat && !initialGreetingDone && lastInitialInboundVoiceAt && Date.now() - lastInitialInboundVoiceAt < 1800) {
       scheduleInitialGreeting(1900);
       return;
@@ -783,6 +835,7 @@ export function bridgeTwilioToOpenAI(twilioWs) {
       return;
     }
     initialGreetingInProgress = true;
+    responseRequestPending = true;
     if (repeat) initialGreetingRepeated = true;
     openaiWs.send(JSON.stringify({
       type: "response.create",
@@ -817,6 +870,16 @@ export function bridgeTwilioToOpenAI(twilioWs) {
       const waitMs = waitingAfterInitialGreeting ? 12000 : waitingForCustomer ? 6500 : 2200;
 
       if (openaiWs.readyState !== WebSocket.OPEN) {
+        resetSilenceTimer();
+        return;
+      }
+
+      if (customerSpeechActive || pendingCustomerTurns.size || assistantIsPlaying() || responseRequestPending) {
+        resetSilenceTimer();
+        return;
+      }
+
+      if (!initialGreetingDone && !initialGreetingInProgress) {
         resetSilenceTimer();
         return;
       }
@@ -901,14 +964,15 @@ export function bridgeTwilioToOpenAI(twilioWs) {
             format: { type: "audio/pcmu" },
             transcription: {
               model: "gpt-4o-mini-transcribe",
-              prompt: "Trascrivi solo parole realmente pronunciate in italiano o inglese. Ignora rumori di fondo, brusii, musica, voci lontane, micro-assensi e parole non chiare. Non inventare frasi. Non trascrivere Sea Next, Seanxt o SeaNXT se non viene pronunciato chiaramente dal cliente."
+              prompt: "Trascrivi fedelmente il parlato, anche con accenti regionali e dialetti italiani, senza tradurre e senza inventare parole. Conserva i brevi assensi pronunciati. Ignora rumori di fondo, musica e voci lontane. Non trascrivere Sea Next, Seanxt o SeaNXT se non viene pronunciato chiaramente dal cliente."
             },
             turn_detection: {
               type: "server_vad",
               threshold: 0.6,
               prefix_padding_ms: 220,
-              silence_duration_ms: 360,
-              interrupt_response: true
+              silence_duration_ms: 450,
+              create_response: false,
+              interrupt_response: false
             }
           },
           ...(useElevenLabs ? {} : {
@@ -945,6 +1009,9 @@ export function bridgeTwilioToOpenAI(twilioWs) {
     }
 
     if (message.event === "media" && openaiWs.readyState === WebSocket.OPEN) {
+      if (customerSpeechActive && payloadHasVoice(message.media?.payload)) {
+        lastCustomerVoiceAt = Date.now();
+      }
       if (!initialGreetingDone && !initialGreetingInProgress) {
         const initialVoiceEnergy = payloadVoiceEnergy(message.media?.payload);
         if (initialVoiceEnergy > 1500) {
@@ -977,7 +1044,6 @@ export function bridgeTwilioToOpenAI(twilioWs) {
         clearTimeout(initialGreetingTimer);
         logEvent("initial_greeting_repeat_cancelled_by_audio", { callSid: session.callSid });
       }
-      resetSilenceTimer();
       openaiWs.send(JSON.stringify({
         type: "input_audio_buffer.append",
         audio: message.media.payload
@@ -995,12 +1061,13 @@ export function bridgeTwilioToOpenAI(twilioWs) {
     const event = safeJsonParse(raw);
 
     if (event.type === "error") {
+      responseRequestPending = false;
       logEvent("openai_realtime_server_error", {
         error: event.error
       });
       if (["response_cancel_not_active", "conversation_already_has_active_response"].includes(event.error?.code)) {
-        responseInProgress = false;
-        responseStartedAt = 0;
+        // A rejected cancel must not erase the state of another running response.
+        if (event.error?.code === "response_cancel_not_active") modelResponseActive = false;
         flushPendingToolResponse(`server_error_${event.error?.code}`);
         return;
       }
@@ -1019,18 +1086,52 @@ export function bridgeTwilioToOpenAI(twilioWs) {
     }
 
     if (event.type === "response.created") {
+      responseRequestPending = false;
+      activeResponseId = event.response?.id || "";
       responseInProgress = true;
       responseStartedAt = Date.now();
       waitingForCustomer = false;
       resetAssistantResponseAudio();
+      modelResponseActive = true;
+      if (customerSpeechActive && !initialGreetingInProgress) {
+        if (customerTurn) {
+          customerTurn.overlap = true;
+          customerTurn.interrupted = true;
+        }
+        interruptAssistant();
+      }
       resetSilenceTimer();
+    }
+
+    if (event.type === "input_audio_buffer.committed") {
+      const turn = customerTurn || { beforeGreeting: !initialGreetingDone, overlap: false, durationMs: 0 };
+      customerTurn = null;
+      const itemId = event.item_id;
+      if (!turn.overlap || turn.interrupted) {
+        respondToCustomer(turn);
+      } else {
+        // Brief overlapping speech may just be "si" or "ok". Wait briefly for its text.
+        pendingCustomerTurns.set(itemId, turn);
+        turn.timer = setTimeout(() => {
+          pendingCustomerTurns.delete(itemId);
+          respondToCustomer(turn);
+        }, 1000);
+      }
+      return;
     }
 
     if (
       event.type === "conversation.item.input_audio_transcription.completed"
       || event.type === "input_audio_buffer.transcription.completed"
     ) {
-      appendTranscript(session, "Cliente", extractTranscript(event));
+      if (!initialGreetingDone && !initialGreetingInProgress) return;
+      const text = extractTranscript(event);
+      appendTranscript(session, "Cliente", text);
+      const turn = pendingCustomerTurns.get(event.item_id);
+      if (turn) {
+        pendingCustomerTurns.delete(event.item_id);
+        respondToCustomer(turn, text);
+      }
       clearTimeout(initialGreetingTimer);
       return;
     }
@@ -1043,8 +1144,10 @@ export function bridgeTwilioToOpenAI(twilioWs) {
       const transcript = extractTranscript(event);
       if (transcript) {
         if (useElevenLabs) {
-          assistantTextBuffer = assistantTextBuffer || transcript;
-          if (!assistantTtsRemainder.trim()) assistantTtsRemainder = transcript;
+          if (!assistantTextBuffer.trim()) {
+            assistantTextBuffer = transcript;
+            assistantTtsRemainder = transcript;
+          }
         } else {
           appendTranscript(session, "Martina", transcript);
         }
@@ -1072,6 +1175,16 @@ export function bridgeTwilioToOpenAI(twilioWs) {
       logEvent("openai_speech_started", { responseInProgress });
       waitingForCustomer = false;
       customerSpeechActive = true;
+      lastCustomerVoiceAt = Date.now();
+      customerTurn = {
+        startedAt: Date.now(),
+        audioStartMs: event.audio_start_ms,
+        overlap: responseInProgress || assistantIsPlaying(),
+        beforeGreeting: !initialGreetingDone && !initialGreetingInProgress,
+        interrupted: false,
+        durationMs: 0
+      };
+      clearTimeout(silenceTimer);
       if (initialGreetingDone) {
         initialCustomerAudioHeard = true;
         clearTimeout(initialGreetingTimer);
@@ -1094,25 +1207,21 @@ export function bridgeTwilioToOpenAI(twilioWs) {
         logEvent("initial_greeting_interrupt_ignored", { callSid: session.callSid });
         return;
       }
-      if ((responseInProgress || Date.now() < assistantAudioQueuedUntil + 350) && openaiWs.readyState === WebSocket.OPEN) {
+      if ((responseInProgress || assistantIsPlaying()) && openaiWs.readyState === WebSocket.OPEN) {
         clearTimeout(bargeInTimer);
-        bargeInTimer = setTimeout(() => {
+        const checkInterruption = () => {
           if (!customerSpeechActive || openaiWs.readyState !== WebSocket.OPEN) return;
-          if (!responseInProgress && Date.now() >= assistantAudioQueuedUntil + 350) return;
+          if (!responseInProgress && !assistantIsPlaying()) return;
+          // VAD includes a trailing silence: a short "si" must not become a long interruption.
+          if (Date.now() - lastCustomerVoiceAt > 180) {
+            bargeInTimer = setTimeout(checkInterruption, 100);
+            return;
+          }
           logEvent("barge_in_confirmed_after_sustained_speech", { callSid: session.callSid });
-          if (responseInProgress) {
-            openaiWs.send(JSON.stringify({ type: "response.cancel" }));
-          }
-          assistantTtsInterrupted = true;
-          ttsPlaybackGeneration += 1;
-          if (streamSid) {
-            twilioWs.send(JSON.stringify({
-              event: "clear",
-              streamSid
-            }));
-          }
-          assistantAudioQueuedUntil = 0;
-        }, 900);
+          if (customerTurn) customerTurn.interrupted = true;
+          interruptAssistant();
+        };
+        bargeInTimer = setTimeout(checkInterruption, 650);
       }
       return;
     }
@@ -1120,6 +1229,12 @@ export function bridgeTwilioToOpenAI(twilioWs) {
     if (event.type === "input_audio_buffer.speech_stopped") {
       customerSpeechActive = false;
       clearTimeout(bargeInTimer);
+      if (customerTurn) {
+        customerTurn.durationMs = Number.isFinite(event.audio_end_ms) && Number.isFinite(customerTurn.audioStartMs)
+          ? Math.max(0, event.audio_end_ms - customerTurn.audioStartMs)
+          : Date.now() - customerTurn.startedAt;
+      }
+      resetSilenceTimer();
     }
 
     if (event.type === "input_audio_buffer.speech_stopped" && !initialGreetingDone && !initialGreetingInProgress) {
@@ -1134,9 +1249,12 @@ export function bridgeTwilioToOpenAI(twilioWs) {
       || event.type === "response.audio.delta"
       || event.type === "response.audio.delta"
     ) && audioDelta && streamSid) {
+      if (assistantTtsInterrupted) return;
       lastAssistantAudioAt = Date.now();
       resetSilenceTimer();
       audioDeltaCount += 1;
+      assistantAudioQueuedUntil = Math.max(assistantAudioQueuedUntil, Date.now())
+        + Math.ceil(Buffer.from(audioDelta, "base64").length / 8);
       if (audioDeltaCount <= 3) {
         logEvent("openai_audio_delta", { count: audioDeltaCount, eventType: event.type });
       }
@@ -1149,6 +1267,9 @@ export function bridgeTwilioToOpenAI(twilioWs) {
     }
 
     if (event.type === "response.done") {
+      const completedResponseId = event.response?.id || activeResponseId;
+      if (completedResponseId !== activeResponseId) return;
+      modelResponseActive = false;
       if (useElevenLabs && !assistantTextBuffer.trim()) {
         assistantTextBuffer = extractTranscript(event);
         assistantTtsRemainder = assistantTextBuffer;
@@ -1159,6 +1280,7 @@ export function bridgeTwilioToOpenAI(twilioWs) {
         queueSpeakableText({ flush: true });
         await assistantTtsQueue;
       }
+      if (completedResponseId !== activeResponseId) return;
       responseInProgress = false;
       responseStartedAt = 0;
       if (initialGreetingInProgress) {
@@ -1238,7 +1360,7 @@ export function bridgeTwilioToOpenAI(twilioWs) {
         onSlowTool: async (toolName, toolArgs = {}) => {
           if (!["cerca_auto", "controlla_disponibilita", "crea_appuntamento"].includes(toolName) || !twilioWs || twilioWs.readyState !== WebSocket.OPEN) return;
           logEvent("tool_call_bridge_audio", { callSid: session.callSid, toolName });
-          if (useElevenLabs && streamSid) {
+          if (useElevenLabs && streamSid && !customerSpeechActive && !assistantIsPlaying() && !assistantTtsInterrupted) {
             const isEnglish = String(toolArgs.language || inferConversationLanguage(session)).toLowerCase().startsWith("en");
             const bridgeText = isEnglish
               ? toolName === "cerca_auto"
@@ -1251,7 +1373,7 @@ export function bridgeTwilioToOpenAI(twilioWs) {
                 : toolName === "crea_appuntamento"
                   ? "Sto inserendo la prenotazione, un attimo."
                   : "Controllo l'agenda, un attimo.";
-            await sendElevenLabsAudio(bridgeText);
+            await queueElevenLabsAudio(bridgeText);
             lastAssistantAudioAt = Date.now();
           }
         }
@@ -1286,6 +1408,9 @@ export function bridgeTwilioToOpenAI(twilioWs) {
   });
 
   twilioWs.on("close", () => {
+    clearTimeout(deferredResponseTimer);
+    for (const turn of pendingCustomerTurns.values()) clearTimeout(turn.timer);
+    ttsAbortController.abort();
     clearTimeout(silenceTimer);
     clearTimeout(initialGreetingTimer);
     clearTimeout(bargeInTimer);
@@ -1293,6 +1418,9 @@ export function bridgeTwilioToOpenAI(twilioWs) {
     openaiWs.close();
   });
   openaiWs.on("close", () => {
+    clearTimeout(deferredResponseTimer);
+    for (const turn of pendingCustomerTurns.values()) clearTimeout(turn.timer);
+    ttsAbortController.abort();
     clearTimeout(silenceTimer);
     clearTimeout(initialGreetingTimer);
     clearTimeout(bargeInTimer);

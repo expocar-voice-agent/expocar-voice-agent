@@ -4,6 +4,7 @@ import { saveLead } from "./leads.js";
 import { notifySeller } from "./whatsapp.js";
 import twilio from "twilio";
 import { config } from "./config.js";
+import { transferAvailability } from "./businessHours.js";
 
 function formatRomeDate(value) {
   const date = new Date(value);
@@ -316,17 +317,7 @@ function normalizePhone(value) {
 }
 
 function isBusinessOpenNow() {
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone: config.business.timezone,
-    weekday: "short",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false
-  }).formatToParts(new Date());
-  const data = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  if (["Sat", "Sun"].includes(data.weekday)) return false;
-  const minutes = Number(data.hour) * 60 + Number(data.minute);
-  return minutes >= config.business.openHour * 60 && minutes < config.business.closeHour * 60;
+  return transferAvailability(new Date(), config.business).open;
 }
 
 function conversationLanguage(args = {}) {
@@ -350,6 +341,11 @@ function transferUnavailableReply(args = {}) {
 }
 
 function transferOutsideHoursReply(args = {}) {
+  if (transferAvailability(new Date(), config.business).reason === "holiday") {
+    return conversationLanguage(args) === "en"
+      ? "Today is a public holiday in Italy, so our consultants aren't available for calls. You can contact us on WhatsApp at our direct number, or I can note your request for a callback on a working day."
+      : "Oggi e un giorno festivo e i consulenti non sono disponibili al telefono. Puo scriverci su WhatsApp al nostro numero diretto, oppure posso annotare la richiesta per farla richiamare in un giorno lavorativo.";
+  }
   return conversationLanguage(args) === "en"
     ? "Our consultants are available Monday to Friday, from ten to seven. I can take your request and have you called back."
     : "In questo momento i consulenti non sono disponibili al trasferimento diretto. Siamo operativi dal lunedi al venerdi, dalle dieci alle diciannove. Intanto, se vuole, raccolgo io la richiesta.";
@@ -502,7 +498,7 @@ export const realtimeTools = [
         language: {
           type: "string",
           enum: ["it", "en"],
-          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente parla inglese o non parla italiano."
+          description: "Lingua concordata: it per italiano, en solo se il cliente parla chiaramente inglese o ha accettato di usarlo."
         }
       }
     }
@@ -533,7 +529,7 @@ export const realtimeTools = [
         language: {
           type: "string",
           enum: ["it", "en"],
-          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente parla inglese o non parla italiano."
+          description: "Lingua concordata: it per italiano, en solo se il cliente parla chiaramente inglese o ha accettato di usarlo."
         }
       }
     }
@@ -560,7 +556,7 @@ export const realtimeTools = [
         language: {
           type: "string",
           enum: ["it", "en"],
-          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente parla inglese o non parla italiano."
+          description: "Lingua concordata: it per italiano, en solo se il cliente parla chiaramente inglese o ha accettato di usarlo."
         }
       }
     }
@@ -592,7 +588,7 @@ export const realtimeTools = [
         language: {
           type: "string",
           enum: ["it", "en"],
-          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente parla inglese o non parla italiano."
+          description: "Lingua concordata: it per italiano, en solo se il cliente parla chiaramente inglese o ha accettato di usarlo."
         }
       }
     }
@@ -608,7 +604,7 @@ export const realtimeTools = [
         language: {
           type: "string",
           enum: ["it", "en"],
-          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente non parla italiano o la conversazione e in inglese."
+          description: "Lingua concordata: it per italiano, en solo se il cliente parla chiaramente inglese o ha accettato di usarlo."
         }
       }
     }
@@ -624,7 +620,7 @@ export const realtimeTools = [
         language: {
           type: "string",
           enum: ["it", "en"],
-          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente parla inglese o non parla italiano."
+          description: "Lingua concordata: it per italiano, en solo se il cliente parla chiaramente inglese o ha accettato di usarlo."
         }
       }
     }
@@ -641,7 +637,7 @@ export const realtimeTools = [
         language: {
           type: "string",
           enum: ["it", "en"],
-          description: "Lingua della conversazione: it se il cliente parla italiano, en se il cliente parla inglese o non parla italiano."
+          description: "Lingua concordata: it per italiano, en solo se il cliente parla chiaramente inglese o ha accettato di usarlo."
         }
       }
     }

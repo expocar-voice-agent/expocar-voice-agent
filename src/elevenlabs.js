@@ -240,7 +240,7 @@ export function prepareTextForTelephoneTts(text) {
   return output.replace(/\s+/g, " ").trim();
 }
 
-async function requestElevenLabsStream(text) {
+async function requestElevenLabsStream(text, signal) {
   const input = prepareTextForTelephoneTts(text);
   if (!elevenLabsConfigured() || !input) return null;
 
@@ -250,6 +250,7 @@ async function requestElevenLabsStream(text) {
 
   return fetch(url, {
     method: "POST",
+    signal,
     headers: {
       "xi-api-key": config.elevenlabs.apiKey,
       "Content-Type": "application/json",
@@ -268,9 +269,9 @@ async function requestElevenLabsStream(text) {
   });
 }
 
-export async function streamElevenLabsUlaw(text, onChunk) {
+export async function streamElevenLabsUlaw(text, onChunk, { signal } = {}) {
   const input = prepareTextForTelephoneTts(text);
-  const response = await requestElevenLabsStream(input);
+  const response = await requestElevenLabsStream(input, signal);
   if (!response) return { skipped: true, chunks: 0, bytes: 0 };
 
   if (!response.ok) {

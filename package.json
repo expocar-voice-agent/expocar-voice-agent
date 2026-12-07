@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "test": "node --experimental-vm-modules --test tests/*.test.js",
     "dev": "node src/server.js",
     "start": "node src/server.js",
     "self-test": "node scripts/self-test.js",
